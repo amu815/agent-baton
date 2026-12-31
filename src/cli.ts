@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -150,22 +151,86 @@ function getAllFlags(flags: Map<string, string[]>, ...names: string[]): string[]
   return out;
 }
 
-function tryCopyToClipboard(text: string): boolean {
-  const candidates: Array<{ cmd: string; args: string[] }> =
-    process.platform === 'darwin'
-      ? [{ cmd: 'pbcopy', args: [] }]
-      : process.platform === 'win32'
-        ? [{ cmd: 'clip', args: [] }]
-        : [
-            { cmd: 'wl-copy', args: [] },
-            { cmd: 'xclip', args: ['-selection', 'clipboard'] },
-            { cmd: 'xsel', args: ['--clipboard', '--input'] },
-          ];
+interface ClipboardCommand {
+  cmd: string;
+  args: string[];
+  utf16?: boolean;
+}
 
-  for (const candidate of candidates) {
+interface ClipboardEnvironment {
+  platform: NodeJS.Platform;
+  env: NodeJS.ProcessEnv;
+  release: string;
+}
+
+interface ClipboardOptions {
+  input: string | Buffer;
+  encoding: 'utf8';
+  shell: false;
+  stdio: ['pipe', 'ignore', 'ignore'];
+  timeout: number;
+}
+
+type ClipboardRunner = (
+  cmd: string,
+  args: string[],
+  options: ClipboardOptions,
+) => unknown;
+
+function clipboardEnvironment(): ClipboardEnvironment {
+  return { platform: process.platform, env: process.env, release: os.release() };
+}
+
+function isWsl({ platform, env, release }: ClipboardEnvironment): boolean {
+  return platform === 'linux' &&
+    (Boolean(env.WSL_DISTRO_NAME || env.WSL_INTEROP) || /microsoft/i.test(release));
+}
+
+export function getClipboardCandidates(runtime: ClipboardEnvironment): ClipboardCommand[] {
+  if (runtime.platform === 'darwin') return [{ cmd: 'pbcopy', args: [] }];
+
+  const clip: ClipboardCommand = { cmd: 'clip.exe', args: [], utf16: true };
+  if (runtime.platform === 'win32') {
+    // Read the prompt from stdin, not from a shell command or argument.
+    const script = '[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())';
+    const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script];
+    return [
+      { cmd: 'powershell.exe', args },
+      { cmd: 'pwsh.exe', args },
+      clip,
+    ];
+  }
+
+  const wayland: ClipboardCommand = { cmd: 'wl-copy', args: [] };
+  const x11: ClipboardCommand[] = [
+    { cmd: 'xclip', args: ['-selection', 'clipboard'] },
+    { cmd: 'xsel', args: ['--clipboard', '--input'] },
+  ];
+  const wsl = isWsl(runtime);
+  if (runtime.env.WAYLAND_DISPLAY) return [wayland, ...(wsl ? [clip] : []), ...x11];
+  if (wsl) return [clip, ...x11, wayland];
+  if (runtime.env.DISPLAY) return [...x11, wayland];
+  return [wayland, ...x11];
+}
+
+export function clipboardFallbackHint(runtime: ClipboardEnvironment): string {
+  if (runtime.platform === 'darwin') return 'Check that pbcopy is available in your desktop session.';
+  if (runtime.platform === 'win32') return 'Check PowerShell (Set-Clipboard) or clip.exe in PATH.';
+  if (isWsl(runtime)) return 'Check Windows interoperability (clip.exe in PATH) or a running WSLg clipboard session.';
+  return 'Install wl-clipboard for Wayland or xclip/xsel for X11 and use an active graphical session.';
+}
+
+export function tryCopyToClipboard(
+  text: string,
+  runtime: ClipboardEnvironment = clipboardEnvironment(),
+  run: ClipboardRunner = (cmd, args, options) => execFileSync(cmd, args, options),
+): boolean {
+  for (const candidate of getClipboardCandidates(runtime)) {
     try {
-      execFileSync(candidate.cmd, candidate.args, {
-        input: text,
+      // clip.exe accepts UTF-16LE with a BOM; other utilities receive UTF-8.
+      const input = candidate.utf16 ? Buffer.from('\ufeff' + text, 'utf16le') : text;
+      run(candidate.cmd, candidate.args, {
+        input,
         encoding: 'utf8',
         shell: false,
         stdio: ['pipe', 'ignore', 'ignore'],
@@ -173,7 +238,7 @@ function tryCopyToClipboard(text: string): boolean {
       });
       return true;
     } catch {
-      // Try next clipboard binary
+      // Missing or inaccessible helper: try the next platform-appropriate one.
     }
   }
   return false;
@@ -471,6 +536,9 @@ export async function runCli(
 
       const copyAttempted = parsed.booleans.has('--copy');
       const copied = copyAttempted ? tryCopyToClipboard(prompt) : false;
+      if (copyAttempted && !copied) {
+        err(`Clipboard copy failed. ${clipboardFallbackHint(clipboardEnvironment())} Copy the printed prompt manually.`);
+      }
 
       if (jsonMode) {
         out(
