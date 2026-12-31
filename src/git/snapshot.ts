@@ -198,17 +198,81 @@ function countUntrackedLines(cwd: string, relPath: string): number {
   }
 }
 
-function buildCompactDiff(
-  rawDiff: string | null,
-  maxDiffTokens: number,
-): string {
-  if (!rawDiff || maxDiffTokens <= 0) {
-    return '';
-  }
+interface DiffHunk {
+  header: string;
+  lines: string[];
+}
 
-  const normalized = rawDiff.replace(/\r\n/g, '\n');
-  const blocks = normalized.split(/^diff --git /m);
-  const compactChunks: string[] = [];
+interface DiffFileSection {
+  headerLines: string[];
+  hunks: DiffHunk[];
+}
+
+const SIGNATURE_LINE_RE =
+  /(?:\b(?:async\s+)?function\s+[A-Za-z_$][\w$]*|\b(?:export\s+)?(?:abstract\s+)?class\s+[A-Za-z_$][\w$]*|\binterface\s+[A-Za-z_$][\w$]*|\btype\s+[A-Za-z_$][\w$]*\s*=|\b(?:export\s+)?(?:const|let)\s+[A-Za-z_$][\w$]*\s*(?::[^=\n]{1,60})?=\s*(?:async\s*)?(?:\(|function\b)|^\s*(?:async\s+)?def\s+[A-Za-z_]\w*|^\s*class\s+[A-Za-z_]\w*|^\s*func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*|^\s*(?:pub\s+(?:crate\s+)?)?(?:async\s+)?fn\s+[A-Za-z_]\w*|^\s*(?:public|private|protected)\s+(?:static\s+)?[A-Za-z_$][\w<>\[\],?\s]{1,50}\s+[A-Za-z_$][\w$]*\s*\(|\b(?:app|router|server)\.(?:get|post|put|patch|delete|use|all|route)\s*\(|@(?:Get|Post|Put|Patch|Delete|RequestMapping|Route)\b)/;
+
+const ASSERTION_LINE_RE =
+  /(?:\bexpect\s*\(|\bassert(?:Equal|DeepEqual|StrictEqual|deepStrictEqual|strictEqual|NotEqual|ok|True|False|That)\s*\(|\bassert\s*\(|\bself\.assert\w*\s*\(|\b(?:t|assert)\.(?:is|deepEqual|equal|strictEqual|ok|true|truthy)\s*\(|\b(?:require|squirrel)\.(?:NoError|Equal|True|Contains)\s*\(|\.(?:toBe|toEqual|toStrictEqual|toThrow|toContain)\b)/;
+
+function isChangedDiffLine(line: string): boolean {
+  if (!line.startsWith('+') && !line.startsWith('-')) {
+    return false;
+  }
+  return !line.startsWith('+++') && !line.startsWith('---');
+}
+
+function isImportOnlyContent(content: string): boolean {
+  const trimmed = content.trim();
+  return (
+    /^(?:import\b|from\s+\S+\s+import\b|#include\b)/.test(trimmed) ||
+    /^(?:export\s+\{[^}]*\}\s+from\b|const\s+\w+\s*=\s*require\s*\()/.test(
+      trimmed,
+    )
+  );
+}
+
+/**
+ * Scores a hunk line for budget retention. Higher is more valuable when
+ * compact diff hunks must be squeezed under a tight token budget:
+ *   4 = function/class/route signature change
+ *   3 = test assertion change
+ *   2 = other code change (non-import, non-formatting)
+ *   1 = surrounding context line
+ *   0 = import-only or whitespace/formatting churn
+ */
+function lineRetentionPriority(
+  line: string,
+  addedNorm: Set<string>,
+  removedNorm: Set<string>,
+): number {
+  if (!isChangedDiffLine(line)) {
+    return 1;
+  }
+  const content = line.slice(1);
+  const norm = content.replace(/\s+/g, '');
+  if (
+    norm &&
+    (line.startsWith('+')
+      ? removedNorm.has(norm)
+      : addedNorm.has(norm))
+  ) {
+    return 0;
+  }
+  if (isImportOnlyContent(content)) {
+    return 0;
+  }
+  if (SIGNATURE_LINE_RE.test(content)) {
+    return 4;
+  }
+  if (ASSERTION_LINE_RE.test(content)) {
+    return 3;
+  }
+  return 2;
+}
+
+function parseDiffSections(scrubbedDiff: string): DiffFileSection[] {
+  const blocks = scrubbedDiff.split(/^diff --git /m);
+  const sections: DiffFileSection[] = [];
 
   for (const block of blocks) {
     if (!block.trim()) {
@@ -222,7 +286,12 @@ function buildCompactDiff(
       continue;
     }
 
-    const filteredLines: string[] = [`diff --git ${header}`];
+    const section: DiffFileSection = {
+      headerLines: [`diff --git ${header}`],
+      hunks: [],
+    };
+    let currentHunk: DiffHunk | null = null;
+
     for (let i = 1; i < blockLines.length; i += 1) {
       const line = blockLines[i];
       if (line === undefined) {
@@ -235,18 +304,281 @@ function buildCompactDiff(
       ) {
         continue;
       }
-      filteredLines.push(line);
+      if (line.startsWith('@@')) {
+        currentHunk = { header: line, lines: [] };
+        section.hunks.push(currentHunk);
+      } else if (currentHunk) {
+        currentHunk.lines.push(line);
+      } else {
+        section.headerLines.push(line);
+      }
     }
-    compactChunks.push(filteredLines.join('\n').trimEnd());
+
+    while (
+      section.hunks.length > 0 &&
+      (section.hunks[section.hunks.length - 1]?.lines.length ?? 0) === 0
+    ) {
+      section.hunks.pop();
+    }
+    sections.push(section);
   }
 
-  const combined = compactChunks.join('\n\n').trim();
-  if (!combined) {
+  return sections;
+}
+
+function hunkPriorityScore(hunk: DiffHunk): number {
+  const addedNorm = new Set<string>();
+  const removedNorm = new Set<string>();
+  for (const l of hunk.lines) {
+    if (l.startsWith('+') && !l.startsWith('+++')) {
+      addedNorm.add(l.slice(1).replace(/\s+/g, ''));
+    } else if (l.startsWith('-') && !l.startsWith('---')) {
+      removedNorm.add(l.slice(1).replace(/\s+/g, ''));
+    }
+  }
+
+  let score = 0;
+  for (const l of hunk.lines) {
+    if (!isChangedDiffLine(l)) {
+      continue;
+    }
+    const p = lineRetentionPriority(l, addedNorm, removedNorm);
+    if (p === 4) score += 6;
+    else if (p === 3) score += 4;
+    else if (p === 2) score += 1;
+  }
+  return score;
+}
+
+/**
+ * Squeezes an oversized hunk by dropping lowest-priority lines first (imports
+ * and formatting churn, then distant context), keeping signature/assertion and
+ * other code-change lines plus adjacent context.
+ */
+function compactHunkLines(hunk: DiffHunk, maxTokens: number): string[] {
+  const addedNorm = new Set<string>();
+  const removedNorm = new Set<string>();
+  for (const l of hunk.lines) {
+    if (l.startsWith('+') && !l.startsWith('+++')) {
+      addedNorm.add(l.slice(1).replace(/\s+/g, ''));
+    } else if (l.startsWith('-') && !l.startsWith('---')) {
+      removedNorm.add(l.slice(1).replace(/\s+/g, ''));
+    }
+  }
+
+  const priorities = hunk.lines.map((l) =>
+    lineRetentionPriority(l, addedNorm, removedNorm),
+  );
+  const keep = new Set<number>();
+  for (let i = 0; i < priorities.length; i += 1) {
+    if ((priorities[i] ?? 0) >= 2) {
+      keep.add(i);
+    }
+  }
+
+  if (keep.size === 0) {
+    return [];
+  }
+
+  const buildText = (indices: Set<number>): string =>
+    hunk.lines
+      .filter((_, idx) => indices.has(idx))
+      .join('\n');
+
+  const fits = (indices: Set<number>): boolean =>
+    estimateTokens(buildText(indices)) <= maxTokens;
+
+  // Add adjacent context lines (priority 1) next to kept code-change lines first.
+  for (const idx of Array.from(keep)) {
+    for (const neighbor of [idx - 1, idx + 1]) {
+      if (
+        neighbor >= 0 &&
+        neighbor < priorities.length &&
+        !keep.has(neighbor) &&
+        (priorities[neighbor] ?? 0) === 1
+      ) {
+        keep.add(neighbor);
+        if (!fits(keep)) {
+          keep.delete(neighbor);
+        }
+      }
+    }
+  }
+
+  // Fill remaining budget with omitted priority-0 lines in priority order.
+  const omittedByPriority = priorities
+    .map((p, idx) => ({ p, idx }))
+    .filter((x) => !keep.has(x.idx))
+    .sort((a, b) => b.p - a.p || a.idx - b.idx);
+
+  for (const item of omittedByPriority) {
+    keep.add(item.idx);
+    if (!fits(keep)) {
+      keep.delete(item.idx);
+    }
+  }
+
+  const ordered = hunk.lines.filter((_, idx) => keep.has(idx));
+  return trimToTokenBudget(ordered.join('\n'), maxTokens, {
+    preserveCodeFenceClosure: false,
+  }).split('\n');
+}
+
+function prioritizeCompactDiffSections(
+  sections: DiffFileSection[],
+  maxDiffTokens: number,
+): string {
+  const renderSelection = (
+    keepHunks: Map<number, Map<number, string[]>>,
+  ): string => {
+    const out: string[] = [];
+    for (let fi = 0; fi < sections.length; fi += 1) {
+      const selected = keepHunks.get(fi);
+      const sec = sections[fi];
+      if (!sec || !selected || selected.size === 0) {
+        continue;
+      }
+      out.push(sec.headerLines.join('\n').trimEnd());
+      for (let hi = 0; hi < sec.hunks.length; hi += 1) {
+        const lines = selected.get(hi);
+        if (lines) {
+          out.push(sec.hunks[hi]?.header ?? '');
+          out.push(lines.join('\n'));
+        }
+      }
+    }
+    return out.filter((s) => s.length > 0).join('\n').trim();
+  };
+
+  interface HunkCandidate {
+    fi: number;
+    hi: number;
+    hunk: DiffHunk;
+    score: number;
+    cost: number;
+  }
+
+  const candidates: HunkCandidate[] = [];
+  for (let fi = 0; fi < sections.length; fi += 1) {
+    const sec = sections[fi];
+    if (!sec) {
+      continue;
+    }
+    for (let hi = 0; hi < sec.hunks.length; hi += 1) {
+      const hunk = sec.hunks[hi];
+      if (!hunk) {
+        continue;
+      }
+      const body = `${hunk.header}\n${hunk.lines.join('\n')}`;
+      candidates.push({
+        fi,
+        hi,
+        hunk,
+        score: hunkPriorityScore(hunk),
+        cost: estimateTokens(`\n${body}`),
+      });
+    }
+  }
+
+  // Leave ~8% margin so the final assembly does not need a hard mid-line cut.
+  const effectiveBudget = Math.max(16, Math.floor(maxDiffTokens * 0.92));
+  const keepHunks = new Map<number, Map<number, string[]>>();
+  const usedFiles = new Set<number>();
+  let usedTokens = 0;
+
+  const orderedByPriority = candidates
+    .map((c, idx) => ({ c, idx }))
+    .sort((a, b) => b.c.score - a.c.score || a.idx - b.idx)
+    .map((x) => x.c);
+
+  for (const cand of orderedByPriority) {
+    const fileExtra = usedFiles.has(cand.fi)
+      ? 0
+      : estimateTokens(`\n${sections[cand.fi]?.headerLines.join('\n') ?? ''}`) + 2;
+    const remaining = effectiveBudget - usedTokens - fileExtra;
+
+    if (cand.score > 0 && cand.cost <= remaining) {
+      if (!keepHunks.has(cand.fi)) {
+        keepHunks.set(cand.fi, new Map());
+      }
+      keepHunks.get(cand.fi)?.set(cand.hi, cand.hunk.lines);
+      usedFiles.add(cand.fi);
+      usedTokens += cand.cost + fileExtra;
+      continue;
+    }
+
+    if (remaining >= 12 && cand.score > 0) {
+      const compacted = compactHunkLines(cand.hunk, remaining);
+      const compactCost = estimateTokens(
+        `\n${compacted.join('\n')}`,
+      );
+      if (
+        compacted.length > 0 &&
+        compactCost <= remaining &&
+        compacted.some((l) => isChangedDiffLine(l))
+      ) {
+        if (!keepHunks.has(cand.fi)) {
+          keepHunks.set(cand.fi, new Map());
+        }
+        keepHunks.get(cand.fi)?.set(cand.hi, compacted);
+        usedFiles.add(cand.fi);
+        usedTokens += compactCost + fileExtra;
+      }
+    }
+  }
+
+  const result = renderSelection(keepHunks);
+  if (!result) {
+    return '';
+  }
+  return trimToTokenBudget(result, maxDiffTokens, {
+    preserveCodeFenceClosure: false,
+  });
+}
+
+function buildCompactDiff(
+  rawDiff: string | null,
+  maxDiffTokens: number,
+): string {
+  if (!rawDiff || maxDiffTokens <= 0) {
     return '';
   }
 
-  const scrubbed = redactSensitiveText(combined).text;
-  return trimToTokenBudget(scrubbed, maxDiffTokens, {
+  const normalized = rawDiff.replace(/\r\n/g, '\n');
+  const sections = parseDiffSections(
+    redactSensitiveText(normalized).text,
+  );
+  if (sections.length === 0) {
+    return '';
+  }
+
+  const renderFull = (): string => {
+    const chunks = sections.map((sec) => {
+      const parts = [sec.headerLines.join('\n').trimEnd()];
+      for (const h of sec.hunks) {
+        parts.push(h.header);
+        parts.push(h.lines.join('\n'));
+      }
+      return parts.filter((p) => p.length > 0).join('\n');
+    });
+    return chunks.join('\n\n').trim();
+  };
+
+  const full = renderFull();
+  if (!full) {
+    return '';
+  }
+
+  // Preserve exact full diff order/content whenever it already fits budget.
+  if (estimateTokens(full) <= maxDiffTokens) {
+    return full;
+  }
+
+  const prioritized = prioritizeCompactDiffSections(sections, maxDiffTokens);
+  if (prioritized) {
+    return prioritized;
+  }
+  return trimToTokenBudget(full, maxDiffTokens, {
     preserveCodeFenceClosure: false,
   });
 }
