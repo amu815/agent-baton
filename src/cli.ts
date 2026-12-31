@@ -17,12 +17,17 @@ import {
   loadLatestCapsule,
 } from './store/storage.js';
 import { packCapsule } from './capsule/pack.js';
+import {
+  diffCapsules,
+  resolveCapsuleSelector,
+} from './capsule/diff.js';
 import { formatResumePrompt } from './capsule/format.js';
 import { checkGitDrift } from './git/snapshot.js';
 import { getDemoRelayChain } from './demo/fixtures.js';
 import {
   renderCheckView,
   renderDemoView,
+  renderDiffView,
   renderHistoryView,
   renderPackView,
   renderResumeView,
@@ -232,6 +237,11 @@ COMMANDS:
   history                       Inspect relay chain and export Timeline HTML / Relay Card SVG
     --html <path>               Write zero-CDN interactive dark-mode Timeline HTML dashboard
     --svg <path>                Write 860x400 dark-theme Relay Card SVG
+    --cwd <dir>                 Target workspace directory
+    --json                      Emit machine-readable JSON
+
+  diff <hopA> <hopB>            Compare facts, decisions, dead-ends & touched files between two hops
+    (Selectors: hop numbers like \`1 2\` or capsule IDs; reports direction hopA -> hopB)
     --cwd <dir>                 Target workspace directory
     --json                      Emit machine-readable JSON
 
@@ -555,6 +565,27 @@ export async function runCli(
         );
       } else {
         out(renderHistoryView(capsules, { htmlPath, svgPath }));
+      }
+      return 0;
+    }
+
+    if (subcommand === 'diff') {
+      const hopA = parsed.positionals[1];
+      const hopB = parsed.positionals[2];
+      if (!hopA || !hopB) {
+        throw new Error(
+          'Missing hop selector(s). Usage: agent-baton diff <hopA> <hopB> (hop number or capsule ID).',
+        );
+      }
+
+      const before = resolveCapsuleSelector(baseCwd, hopA);
+      const after = resolveCapsuleSelector(baseCwd, hopB);
+      const result = diffCapsules(before, after);
+
+      if (jsonMode) {
+        out(JSON.stringify(result, null, 2));
+      } else {
+        out(renderDiffView(result));
       }
       return 0;
     }

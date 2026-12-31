@@ -62,6 +62,16 @@ export {
 } from './capsule/pack.js';
 
 export {
+  diffCapsules,
+  resolveCapsuleSelector,
+  type HopDiffResult,
+  type HopEndpoint,
+  type HopGitDiff,
+  type StringListDiff,
+  type ValueChange,
+} from './capsule/diff.js';
+
+export {
   formatCapsuleMarkdown,
   formatResumePrompt,
   getAgentLaunchHint,
@@ -74,6 +84,7 @@ export {
   isColorEnabled,
   renderCheckView,
   renderDemoView,
+  renderDiffView,
   renderHistoryView,
   renderPackView,
   renderResumeView,

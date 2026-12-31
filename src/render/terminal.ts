@@ -1,4 +1,5 @@
 import type { BatonCapsule, DriftCheckResult } from '../types.js';
+import type { HopDiffResult, StringListDiff } from '../capsule/diff.js';
 import { getAgentLaunchHint } from '../capsule/format.js';
 
 export interface TerminalRenderOptions {
@@ -303,5 +304,71 @@ export function renderDemoView(
     `${c.dim('Try in any repo:')} ${c.cyan('agent-baton log dead-end "..." && agent-baton pack --to codex')}`,
   );
 
+  return lines.join('\n');
+}
+
+export function renderDiffView(
+  diff: HopDiffResult,
+  opts?: TerminalRenderOptions,
+): string {
+  const c = makePalette(isColorEnabled(opts?.color));
+  const lines: string[] = [];
+
+  lines.push(
+    `${c.bold(c.cyan('BATON DIFF'))}  Hop #${diff.from.hopNumber} -> Hop #${diff.to.hopNumber}${diff.hasChanges ? '' : `  ${c.dim('(no changes)')}`}`,
+  );
+  lines.push(c.dim('─'.repeat(76)));
+  lines.push(`${c.bold('Capsules:')}  ${c.dim(diff.from.id)} -> ${c.dim(diff.to.id)}`);
+  lines.push(
+    `${c.bold('Git:')}       ${diff.git.headChanged || diff.git.branchChanged ? c.yellow(`${diff.git.before} -> ${diff.git.after}`) : diff.git.after}`,
+  );
+
+  if (!diff.hasChanges) {
+    lines.push(c.dim('─'.repeat(76)));
+    lines.push(diff.summary);
+    return lines.join('\n');
+  }
+
+  if (diff.goalChange) {
+    lines.push(`${c.bold('Goal:')}      ${diff.goalChange.before} -> ${diff.goalChange.after}`);
+  }
+  if (diff.nextStepChange) {
+    lines.push(
+      `${c.bold('Next Step:')} ${c.dim(diff.nextStepChange.before)} -> ${c.green(diff.nextStepChange.after)}`,
+    );
+  }
+
+  const renderListDiff = (title: string, d: StringListDiff): void => {
+    lines.push(`${c.bold(`${title}:`)} ${c.green(`+${d.added.length}`)} / ${c.red(`-${d.removed.length}`)}`);
+    for (const item of d.added) {
+      lines.push(`  ${c.green('+')} ${item}`);
+    }
+    for (const item of d.removed) {
+      lines.push(`  ${c.red('-')} ${item}`);
+    }
+  };
+
+  renderListDiff('Facts', diff.facts);
+  renderListDiff('Decisions', diff.decisions);
+  renderListDiff('Dead-Ends', diff.deadEnds);
+  renderListDiff('Todos', diff.todos);
+
+  lines.push(`${c.bold('Touched Files:')} ${diff.touchedFiles.length}`);
+  for (const f of diff.touchedFiles) {
+    const detail = f.before && f.after
+      ? `(${f.before} -> ${f.after})`
+      : f.after
+        ? `(${f.after})`
+        : `(was ${f.before ?? 'clean'})`;
+    lines.push(`  - [${c.yellow(f.change)}] ${f.path} ${detail}`);
+  }
+
+  lines.push(`${c.bold('New Commits:')} ${diff.commitsAdded.length}`);
+  for (const commit of diff.commitsAdded) {
+    lines.push(`  - ${c.cyan(commit.sha)} ${commit.subject}`);
+  }
+
+  lines.push(c.dim('─'.repeat(76)));
+  lines.push(diff.summary);
   return lines.join('\n');
 }

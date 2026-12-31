@@ -82,6 +82,9 @@ npx agent-baton resume --to codex --copy
 
 # 4. Inspect full multi-hop relay history and export interactive dashboard
 npx agent-baton history --html baton-timeline.html
+
+# 5. Compare new facts, decisions, dead-ends, and touched files between two hops
+npx agent-baton diff 1 2
 ```
 
 ---
