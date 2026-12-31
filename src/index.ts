@@ -68,6 +68,8 @@ export {
   type AgentLaunchHint,
 } from './capsule/format.js';
 
+export { formatPrSummaryMarkdown } from './capsule/pr-summary.js';
+
 export { getDemoRelayChain } from './demo/fixtures.js';
 
 export {

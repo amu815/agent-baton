@@ -82,6 +82,11 @@ npx agent-baton resume --to codex --copy
 
 # 4. Inspect full multi-hop relay history and export interactive dashboard
 npx agent-baton history --html baton-timeline.html
+
+# 5. Generate a GitHub PR description summarizing the whole relay chain (.baton/runs/)
+npx agent-baton pr-summary --out pr-body.md
+# Or use it directly with GitHub CLI:
+gh pr create --title "My PR" --body-file pr-body.md
 ```
 
 ---

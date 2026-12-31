@@ -18,6 +18,7 @@ import {
 } from './store/storage.js';
 import { packCapsule } from './capsule/pack.js';
 import { formatResumePrompt } from './capsule/format.js';
+import { formatPrSummaryMarkdown } from './capsule/pr-summary.js';
 import { checkGitDrift } from './git/snapshot.js';
 import { getDemoRelayChain } from './demo/fixtures.js';
 import {
@@ -232,6 +233,12 @@ COMMANDS:
   history                       Inspect relay chain and export Timeline HTML / Relay Card SVG
     --html <path>               Write zero-CDN interactive dark-mode Timeline HTML dashboard
     --svg <path>                Write 860x400 dark-theme Relay Card SVG
+    --cwd <dir>                 Target workspace directory
+    --json                      Emit machine-readable JSON
+
+  pr-summary                    Generate GitHub PR description Markdown from .baton/runs/
+    --out <path>                Also write Markdown to a file
+    --copy                      Also copy Markdown to system clipboard
     --cwd <dir>                 Target workspace directory
     --json                      Emit machine-readable JSON
 
@@ -555,6 +562,42 @@ export async function runCli(
         );
       } else {
         out(renderHistoryView(capsules, { htmlPath, svgPath }));
+      }
+      return 0;
+    }
+
+    if (subcommand === 'pr-summary') {
+      const capsules = listCapsules(baseCwd);
+      if (capsules.length === 0) {
+        throw new Error(
+          'No baton capsules found in .baton/runs/. Run `agent-baton pack` first.',
+        );
+      }
+
+      const markdown = formatPrSummaryMarkdown(capsules);
+      const outFlag = getLastFlag(parsed.flags, '--out');
+      const markdownPath = outFlag
+        ? writeExportFile(baseCwd, outFlag, markdown)
+        : undefined;
+
+      const copyAttempted = parsed.booleans.has('--copy');
+      const copied = copyAttempted ? tryCopyToClipboard(markdown) : false;
+
+      if (jsonMode) {
+        out(
+          JSON.stringify(
+            {
+              count: capsules.length,
+              markdown,
+              copied,
+              ...(markdownPath ? { markdownPath } : {}),
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        out(markdown.trimEnd());
       }
       return 0;
     }
