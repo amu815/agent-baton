@@ -19,6 +19,7 @@ import {
   validateSafeId,
 } from '../store/storage.js';
 import { getDemoRelayChain } from '../demo/fixtures.js';
+import { packCapsule } from '../capsule/pack.js';
 
 function withTempDir(fn: (dir: string) => void): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-test-store-'));
@@ -193,6 +194,184 @@ describe('storage: journal persistence, path containment, and checksum integrity
         listed.map((c) => c.hopNumber),
         [1, 2, 3],
       );
+    });
+  });
+});
+
+describe('transcripts: opt-in agent session extractors (Cursor, Windsurf, Cline, OpenCode) (#1)', () => {
+  const makeSecret = (suffix: string): string =>
+    ['gh', 'p_', `Synthetic${suffix}TranscriptToken12345678`].join('');
+  const homePrefix = ['', ['U', 's', 'e', 'r', 's'].join(''), 'alice-work'].join('/');
+
+  it('parses Cursor bubble exports with numeric message types and tool errors', () => {
+    withTempDir((dir) => {
+      const secret = makeSecret('Cursor');
+      const bubbles = [
+        {
+          type: 1,
+          text: `Fix token refresh loop in ${homePrefix}/app/auth.ts using key ${secret}`,
+        },
+        { type: 2, text: 'Inspecting refresh call sites.' },
+        {
+          type: 2,
+          content: [
+            {
+              type: 'tool_result',
+              is_error: true,
+              content: 'Error: EACCES permission denied reading secrets.env',
+            },
+          ],
+        },
+        {
+          type: 2,
+          text: 'Conclusion: cached access token expiry and verified 14 tests pass.',
+        },
+      ];
+      const filePath = path.join(dir, 'chat-export.json');
+      fs.writeFileSync(filePath, JSON.stringify(bubbles, null, 2), 'utf8');
+
+      const report = extractTranscriptReport(filePath, 8);
+      const joined = report.highlights.join('\n');
+      assert.ok(!joined.includes(secret));
+      assert.ok(!joined.includes('alice-work'));
+      assert.ok(joined.includes('[REDACTED:GITHUB_TOKEN]'));
+      assert.ok(report.highlights.some((h) => h.startsWith('Prompt:')));
+      assert.ok(report.highlights.some((h) => h.startsWith('Error:') && h.includes('EACCES')));
+      assert.ok(report.highlights.some((h) => h.startsWith('Takeaway:') && h.includes('Conclusion:')));
+
+      // Explicit opt-in format override also works via TranscriptExtractionOptions.
+      const explicit = extractTranscriptReport(filePath, 8, { format: 'cursor' });
+      assert.deepEqual(explicit.highlights, report.highlights);
+    });
+  });
+
+  it('parses Windsurf Cascade JSONL exports with userMessage, stepType, and tool failures', () => {
+    withTempDir((dir) => {
+      const secret = makeSecret('Windsurf');
+      const lines = [
+        JSON.stringify({ userMessage: 'Prevent duplicate invoice charges on retry' }),
+        JSON.stringify({
+          stepType: 'TOOL_EXECUTION_OUTPUT',
+          output: `npm test failed: upstream rejected credential ${secret} (401)`,
+        }),
+        JSON.stringify({
+          stepType: 'PLANNER_RESPONSE',
+          output: 'Root cause fixed: persist idempotency key before calling gateway.',
+        }),
+      ];
+      const filePath = path.join(dir, 'cascade-session.jsonl');
+      fs.writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8');
+
+      const report = extractTranscriptReport(filePath, 8);
+      const joined = report.highlights.join('\n');
+      assert.ok(!joined.includes(secret));
+      assert.ok(joined.includes('[REDACTED:GITHUB_TOKEN]'));
+      assert.ok(report.highlights.some((h) => h.startsWith('Prompt:') && h.includes('duplicate invoice')));
+      assert.ok(report.highlights.some((h) => h.startsWith('Error:')));
+      assert.ok(report.highlights.some((h) => h.startsWith('Takeaway:') && h.includes('Root cause fixed')));
+    });
+  });
+
+  it('parses Cline ui_messages exports skipping partial rows and non-error tool noise', () => {
+    withTempDir((dir) => {
+      const secret = makeSecret('Cline');
+      const uiMessages = [
+        { ts: 1, type: 'say', say: 'task', text: 'Fix webhook signature mismatch on checkout' },
+        { ts: 2, type: 'say', say: 'text', text: 'PARTIAL_FRAGMENT_SHOULD_NOT_APPEAR', partial: true },
+        { ts: 3, type: 'ask', ask: 'tool', text: 'Run bash command?' },
+        {
+          ts: 4,
+          type: 'say',
+          say: 'command_output',
+          text: 'Everything succeeded cleanly with zero warnings',
+        },
+        {
+          ts: 5,
+          type: 'say',
+          say: 'api_req_failed',
+          text: `Request failed with 429 rate limit using token ${secret}`,
+        },
+        {
+          ts: 6,
+          type: 'say',
+          say: 'completion_result',
+          text: 'Resolved signature mismatch by reading raw request body bytes; verified in tests.',
+        },
+      ];
+      const filePath = path.join(dir, 'ui_messages.json');
+      fs.writeFileSync(filePath, JSON.stringify(uiMessages, null, 2), 'utf8');
+
+      const report = extractTranscriptReport(filePath, 8);
+      const joined = report.highlights.join('\n');
+      assert.ok(!joined.includes('PARTIAL_FRAGMENT_SHOULD_NOT_APPEAR'));
+      assert.ok(!joined.includes('Everything succeeded cleanly'));
+      assert.ok(!joined.includes('Run bash command?'));
+      assert.ok(!joined.includes(secret));
+      assert.ok(report.highlights.some((h) => h.startsWith('Prompt:') && h.includes('webhook signature')));
+      assert.ok(report.highlights.some((h) => h.startsWith('Error:') && h.includes('429')));
+      assert.ok(report.highlights.some((h) => h.startsWith('Takeaway:') && h.includes('Resolved signature')));
+
+      // Explicit opt-in parser also works for files with neutral names.
+      const neutralPath = path.join(dir, 'neutral-session.log');
+      fs.writeFileSync(neutralPath, JSON.stringify(uiMessages), 'utf8');
+      const explicit = extractTranscriptReport(neutralPath, 8, { format: 'cline' });
+      assert.deepEqual(explicit.highlights, report.highlights);
+    });
+  });
+
+  it('parses OpenCode { info, parts } exports capturing tool failures and skipping tool noise/reasoning', () => {
+    withTempDir((dir) => {
+      const secret = makeSecret('OpenCode');
+      const messages = [
+        {
+          info: { role: 'user' },
+          parts: [{ type: 'text', text: `Add rate limiter to /login (debug key ${secret})` }],
+        },
+        {
+          info: { role: 'assistant' },
+          parts: [
+            { type: 'reasoning', text: 'PRIVATE_REASONING_CHAIN_SHOULD_NOT_APPEAR' },
+            {
+              type: 'tool',
+              tool: 'bash',
+              state: { status: 'error', error: 'ToolError: ECONNREFUSED connecting to test redis' },
+            },
+          ],
+        },
+        {
+          info: { role: 'assistant' },
+          parts: [
+            {
+              type: 'tool',
+              tool: 'read',
+              state: { status: 'completed', output: 'large successful file dump contents' },
+            },
+            { type: 'text', text: 'Conclusion: added sliding-window limiter and verified 429 responses.' },
+          ],
+        },
+      ];
+      const filePath = path.join(dir, 'session-export.json');
+      fs.writeFileSync(filePath, JSON.stringify(messages, null, 2), 'utf8');
+
+      const report = extractTranscriptReport(filePath, 8);
+      const joined = report.highlights.join('\n');
+      assert.ok(!joined.includes(secret));
+      assert.ok(!joined.includes('PRIVATE_REASONING_CHAIN_SHOULD_NOT_APPEAR'));
+      assert.ok(!joined.includes('large successful file dump contents'));
+      assert.ok(report.highlights.some((h) => h.startsWith('Prompt:') && h.includes('rate limiter')));
+      assert.ok(report.highlights.some((h) => h.startsWith('Error:') && h.includes('ECONNREFUSED')));
+      assert.ok(report.highlights.some((h) => h.startsWith('Takeaway:') && h.includes('Conclusion:')));
+
+      // End-to-end via packCapsule transcriptPath (`agent-baton pack --transcript`).
+      const capsule = packCapsule({
+        cwd: dir,
+        transcriptPath: path.basename(filePath),
+        goal: 'Add login rate limiter',
+      });
+      assert.ok(capsule.transcriptHighlights.length > 0);
+      const packedJoined = capsule.transcriptHighlights.join('\n');
+      assert.ok(!packedJoined.includes(secret));
+      assert.ok(packedJoined.includes('[REDACTED:GITHUB_TOKEN]'));
     });
   });
 });
